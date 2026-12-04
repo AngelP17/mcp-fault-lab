@@ -1,0 +1,29 @@
+name: Synthetic agent security boundary
+on:
+  pull_request:
+    paths: ['fault_lab/agent_security.py', '.github/workflows/agent-security.yml']
+  push:
+    branches: [main]
+    paths: ['fault_lab/agent_security.py', '.github/workflows/agent-security.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run deterministic synthetic boundary evaluation
+        run: |
+          mkdir -p out
+          python3 -m fault_lab.agent_security > out/agent-security.json
+          cat out/agent-security.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-agent-security
+          path: out/agent-security.json
+          if-no-files-found: error
