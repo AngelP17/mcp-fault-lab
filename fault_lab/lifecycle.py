@@ -115,12 +115,55 @@ async def _reopen(run: dict[str, Any], mode: str, url: str) -> None:
     run["recovery"] = "second session" if run["recovered"] else "second session failed"
 
 
+async def _execute_lifecycle(
+    scenario: Scenario,
+    mode: str,
+    url: str,
+    proxy: ChaosProxy | None,
+    budget: float,
+    run: dict[str, Any],
+    before_ids: set[int],
+) -> None:
+    if scenario.lifecycle == "cancel_inflight":
+        await _cancel_inflight(run, mode, url, budget)
+    elif scenario.lifecycle == "cancel_stalled_session":
+        if proxy is None:
+            raise RuntimeError("cancel_stalled_session requires the chaos proxy")
+        await _cancel_stalled(run, mode, url, proxy)
+    elif scenario.lifecycle == "reopen_session":
+        await _reopen(run, mode, url)
+    else:
+        raise ValueError(f"unknown lifecycle {scenario.lifecycle}")
+    # cancel_inflight leaves the upstream tool running until it returns; that
+    # server work is not this proxy's stalled request. Stall and reopen must
+    # release every request cycle the harness still owns.
+    if scenario.lifecycle in {"cancel_stalled_session", "reopen_session"}:
+        grace_deadline = time.perf_counter() + RELEASE_GRACE_S
+
+        def lingering() -> list[asyncio.Task]:
+            return [task for task in asgi_request_cycles() if id(task) not in before_ids]
+
+        while lingering() and time.perf_counter() < grace_deadline:
+            await asyncio.sleep(0.05)
+        leaked = lingering()
+        if leaked:
+            detail = f"{len(leaked)} ASGI request cycle(s) still running after the client released the session"
+            # Legacy cancellation currently leaves the session sockets open.
+            # Auto mode is required to release them; legacy is reported and compared.
+            if mode == "legacy" and scenario.lifecycle == "cancel_stalled_session":
+                run["resource_warning"] = detail
+            else:
+                run["resource_leak"] = detail
+    run["closed_session_rejected"] = await _closed_session_rejected(url, mode)
+
+
 async def run_lifecycle(
     scenario: Scenario,
     mode: str,
     url: str,
     proxy: ChaosProxy | None,
     budget: float,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     from .run import describe_exc, evaluate
 
@@ -136,43 +179,28 @@ async def run_lifecycle(
     }
     before_ids = {id(task) for task in asgi_request_cycles()}
     started = time.perf_counter()
-    try:
-        if scenario.lifecycle == "cancel_inflight":
-            await _cancel_inflight(run, mode, url, budget)
-        elif scenario.lifecycle == "cancel_stalled_session":
-            if proxy is None:
-                raise RuntimeError("cancel_stalled_session requires the chaos proxy")
-            await _cancel_stalled(run, mode, url, proxy)
-        elif scenario.lifecycle == "reopen_session":
-            await _reopen(run, mode, url)
-        else:
-            raise ValueError(f"unknown lifecycle {scenario.lifecycle}")
-        # cancel_inflight leaves the upstream tool running until it returns; that
-        # server work is not this proxy's stalled request. Stall and reopen must
-        # release every request cycle the harness still owns.
-        if scenario.lifecycle in {"cancel_stalled_session", "reopen_session"}:
-            deadline = time.perf_counter() + RELEASE_GRACE_S
-
-            def lingering() -> list[asyncio.Task]:
-                return [task for task in asgi_request_cycles() if id(task) not in before_ids]
-
-            while lingering() and time.perf_counter() < deadline:
-                await asyncio.sleep(0.05)
-            leaked = lingering()
-            if leaked:
-                detail = f"{len(leaked)} ASGI request cycle(s) still running after the client released the session"
-                # Legacy cancellation currently leaves the session sockets open.
-                # Auto mode is required to release them; legacy is reported and compared.
-                if mode == "legacy" and scenario.lifecycle == "cancel_stalled_session":
-                    run["resource_warning"] = detail
-                else:
-                    run["resource_leak"] = detail
-        run["closed_session_rejected"] = await _closed_session_rejected(url, mode)
-    except Exception as exc:  # noqa: BLE001
-        run["client_context_error"] = describe_exc(exc)
-        run.setdefault("outcome", "client_crashed")
-        run.setdefault("recovered", False)
-        run.setdefault("teardown_clean", False)
+    limit = budget * 3 if deadline is None else deadline
+    probe = asyncio.create_task(_execute_lifecycle(scenario, mode, url, proxy, budget, run, before_ids))
+    done, _pending = await asyncio.wait({probe}, timeout=limit)
+    if probe not in done:
+        probe.cancel()
+        await asyncio.wait({probe}, timeout=1.0)
+        if probe.done():
+            try:
+                probe.exception()
+            except asyncio.CancelledError:
+                pass
+        run["outcome"] = "hang"
+        run["lifecycle_timeout"] = f"lifecycle probe exceeded {limit:.1f}s"
+        run["recovered"] = False
+        run["teardown_clean"] = False
+    else:
+        exc = probe.exception()
+        if exc is not None:
+            run["client_context_error"] = describe_exc(exc)
+            run.setdefault("outcome", "client_crashed")
+            run.setdefault("recovered", False)
+            run.setdefault("teardown_clean", False)
     run["elapsed_s"] = round(time.perf_counter() - started, 2)
     run["checks"] = evaluate(scenario, run)
     return run

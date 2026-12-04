@@ -1,3 +1,4 @@
+import os
 import unittest
 from pathlib import Path
 
@@ -31,6 +32,10 @@ class BaselineLockTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_lock("uvicorn==0.55.0\n")
 
+    @unittest.skipUnless(
+        os.environ.get("FAULT_LAB_PROFILE", "baseline") == "baseline",
+        "the installed environment is compared to the lock only for the baseline profile",
+    )
     def test_installed_environment_matches_the_lock(self):
         mismatches = environment_mismatches(parse_lock(LOCK.read_text()))
         self.assertEqual(mismatches, [])

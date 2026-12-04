@@ -11,6 +11,8 @@ jobs:
   fault-suite:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      FAULT_LAB_PROFILE: ${{ matrix.profile }}
     strategy:
       fail-fast: false
       matrix:
@@ -43,12 +45,26 @@ jobs:
           set +e
           python -m fault_lab.run --out out --repeats 3 --profile "${{ matrix.profile }}"
           status=$?
-          set -e
           python scripts/classify_report.py out/report.json --runner-exit "$status" --repeats 3
-          if [ "${{ matrix.profile }}" = baseline ]; then
-            python scripts/publish_versions.py out/report.json --lock requirements-baseline.lock --out out/versions.md
-          else
-            python scripts/publish_versions.py out/report.json --out out/versions.md
+          class_status=$?
+          publish_status=0
+          if [ -f out/report.json ]; then
+            if [ "${{ matrix.profile }}" = baseline ]; then
+              python scripts/publish_versions.py out/report.json --lock requirements-baseline.lock --out out/versions.md
+            else
+              python scripts/publish_versions.py out/report.json --out out/versions.md
+            fi
+            publish_status=$?
+          fi
+          set -e
+          if [ "$publish_status" -ne 0 ]; then
+            exit "$publish_status"
+          fi
+          if [ "$class_status" -ne 0 ]; then
+            exit "$class_status"
+          fi
+          if [ "$status" -gt 1 ]; then
+            exit "$status"
           fi
       - name: Publish evidence
         if: always()

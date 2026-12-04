@@ -5,13 +5,47 @@ import httpx2
 
 from fault_lab.chaos_proxy import ChaosProxy, Fault
 from fault_lab.lifecycle import asgi_request_cycles, run_lifecycle
-from fault_lab.run import free_port, serve
+from fault_lab.run import evaluate, free_port, serve
 from fault_lab.scenarios import LIFECYCLE
 from fault_lab.server import build_server
 
 
 def _by_id(scenario_id):
     return next(sc for sc in LIFECYCLE if sc.id == scenario_id)
+
+
+class LifecycleDeadlineTests(unittest.TestCase):
+    def test_expired_probe_is_one_failed_check(self):
+        scenario = _by_id("reopen_session")
+        checks = evaluate(scenario, {
+            "outcome": "hang",
+            "lifecycle_timeout": "lifecycle probe exceeded 18.0s",
+            "recovered": False,
+            "teardown_clean": False,
+            "closed_session_rejected": False,
+            "fault_applied": False,
+        })
+        self.assertEqual([item["check"] for item in checks if item["level"] == "FAIL"], ["lifecycle_timeout"])
+
+    def test_probe_returns_when_the_deadline_expires(self):
+        async def body():
+            upstream = free_port()
+            proxy_port = free_port()
+            server = await serve(build_server().streamable_http_app(), upstream, "on")
+            proxy = ChaosProxy(f"http://127.0.0.1:{upstream}")
+            gateway = await serve(proxy, proxy_port, "off")
+            url = f"http://127.0.0.1:{proxy_port}/mcp"
+            try:
+                run = await run_lifecycle(_by_id("reopen_session"), "auto", url, proxy, budget=6, deadline=0.001)
+                failed = [item["check"] for item in run["checks"] if item["level"] == "FAIL"]
+                self.assertEqual(failed, ["lifecycle_timeout"])
+                self.assertLess(run["elapsed_s"], 5)
+            finally:
+                gateway.should_exit = True
+                server.should_exit = True
+                await proxy.aclose()
+
+        asyncio.run(asyncio.wait_for(body(), 8))
 
 
 class ProxyCleanupTests(unittest.TestCase):

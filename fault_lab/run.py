@@ -211,6 +211,10 @@ def evaluate(sc: Scenario, r: dict[str, Any]) -> list[dict[str, str]]:
     oc = r.get("outcome")
     exc = r.get("exception") or {}
 
+    if r.get("lifecycle_timeout"):
+        out.append(chk("FAIL", "lifecycle_timeout", str(r["lifecycle_timeout"])))
+        return out
+
     if r.get("resource_leak"):
         out.append(chk("FAIL", "resource_leak", str(r["resource_leak"])))
     if r.get("resource_warning"):
