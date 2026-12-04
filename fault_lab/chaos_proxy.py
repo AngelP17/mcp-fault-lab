@@ -34,7 +34,7 @@ class Fault:
     kind:
       http          -> reply `status` with a plain-text body, like a gateway would
       http_jsonrpc  -> reply `status` with a JSON-RPC error body (spec-allowed)
-      stall         -> accept the request and never answer
+      stall         -> accept the request and do not answer until the client disconnects
       slow          -> wait `delay` seconds, then forward normally
       truncate_sse  -> start a 200 SSE response, then drop the connection
       truncate_json -> start a 200 JSON response with a short body, then drop
@@ -78,13 +78,13 @@ class ChaosProxy:
         if fault and rpc_method == "tools/call" and (fault.tool is None or fault.tool == tool):
             self.applied.append({"kind": fault.kind, "status": fault.status, "tool": tool})
             log.info("applying fault %s to tools/call %s", fault.kind, tool)
-            await self._apply(fault, scope, body, rpc_id, send)
+            await self._apply(fault, scope, body, rpc_id, send, receive)
             return
         await self._forward(scope, body, send)
 
     # -- faults ---------------------------------------------------------------
 
-    async def _apply(self, fault: Fault, scope, body: bytes, rpc_id: Any, send) -> None:
+    async def _apply(self, fault: Fault, scope, body: bytes, rpc_id: Any, send, receive) -> None:
         k = fault.kind
         if k == "http":
             text = f"synthetic gateway error {fault.status}\n".encode()
@@ -97,7 +97,7 @@ class ChaosProxy:
             }
             await _respond(send, fault.status, json.dumps(payload).encode(), "application/json", fault.headers)
         elif k == "stall":
-            await anyio.sleep_forever()
+            await _stall_until_disconnect(receive)
         elif k == "slow":
             await anyio.sleep(fault.delay)
             await self._forward(scope, body, send)
@@ -135,6 +135,19 @@ class ChaosProxy:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             await resp.aclose()
+
+
+async def _stall_until_disconnect(receive) -> None:
+    """Hold the response open until the client disconnects, then return.
+
+    Returning from the ASGI call is what releases the request cycle. A parallel
+    ``sleep_forever`` does not get cancelled reliably from this task, so the
+    disconnect wait itself is the stall.
+    """
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return
 
 
 async def _read_body(receive) -> bytes:

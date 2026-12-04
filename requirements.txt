@@ -1,3 +1,6 @@
+# Floating canary for the current compatible MCP Python SDK.
+# This file is not the reproducible baseline. A run records the exact
+# versions it resolved; only requirements-baseline.lock is fully pinned.
 mcp>=2.3
 uvicorn>=0.30
 opentelemetry-sdk>=1.40

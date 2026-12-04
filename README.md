@@ -18,11 +18,11 @@ The proxy only faults `tools/call`, so the handshake and the recovery call in ea
 ## Run
 
 ```bash
-pip install -r requirements.txt
-python -m fault_lab.run                                  # all scenarios, auto + legacy protocol modes
+pip install -r requirements-baseline.lock --require-hashes   # reproducible baseline, every transitive pin
+python -m fault_lab.run --profile baseline --repeats 3       # fault catalog, lifecycle probes, flake rates
 python -m fault_lab.run --only truncate_json --modes auto
-python -m fault_lab.run --otlp http://localhost:4318     # also send traces to Jaeger / Tempo / Grafana
-python repros/transport_error_kills_client.py            # minimal standalone repro, no proxy
+python -m fault_lab.run --otlp http://localhost:4318          # also send traces to Jaeger / Tempo / Grafana
+python repros/transport_error_kills_client.py                 # minimal standalone repro, no proxy
 ```
 
 Output goes to `out/`: `report.md` (table + findings), `report.json` (every exception, span, and log line), `harness.log`.
@@ -50,9 +50,15 @@ Handled well: truncated SSE, HTML or empty JSON bodies, JSON-RPC error bodies on
 - Before filing: re-run on `main`, search open and closed issues for the symptom, reduce to a standalone repro.
 - If it's already reported, add evidence to the existing issue instead of opening a duplicate.
 
+## Scope
+
+The harness drives the MCP Python SDK only. It does not claim compatibility with the TypeScript SDK or any other language SDK. Real-model adversarial evaluation is out of scope for this lab.
+
 ## Regression CI
 
-The baseline profile pins MCP 2.3.0; the latest profile installs the current compatible SDK. Transitive dependencies are recorded with `pip freeze` in each CI artifact, not claimed to be fully locked. Each run publishes raw reports and a generated `matrix.md`. Known session-killing transport failures in `truncate_json` are classified XFAIL; new failures fail CI, missing fault application is ERROR, and fixed known failures are XPASS. Historical October findings are not statements about current SDK behavior. See [claim-to-proof matrix](docs/CLAIMS.md).
+The baseline profile installs `requirements-baseline.lock`, which pins MCP 2.3.0 and every transitive distribution with hashes for CPython 3.13 on manylinux x86_64. The latest profile installs `requirements.txt` and is a floating canary, not a second lock. Each run repeats every scenario three times, records a flake rate, and publishes `versions.md` with the exact SDK version, the date, and the resolved distributions. A follow-up job compares the baseline and canary verdicts and fails on a regression or a new flake. Known session-killing transport failures in `truncate_json` are classified XFAIL; new failures fail CI, missing fault application is ERROR, and fixed known failures are XPASS. Historical October findings are not statements about current SDK behavior. See [claim-to-proof matrix](docs/CLAIMS.md).
+
+Lifecycle probes (`cancel_inflight`, `cancel_stalled_session`, `reopen_session`) cancel an in-flight call, require the stalled ASGI request to release when the client disconnects, and check that a closed session cannot be reused while a new session can.
 
 ## Upstream research
 
