@@ -10,7 +10,9 @@ permissions:
 jobs:
   fault-suite:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      FAULT_LAB_PROFILE: ${{ matrix.profile }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,26 +25,72 @@ jobs:
       - name: Install dependencies
         run: |
           if [ "${{ matrix.profile }}" = baseline ]; then
-            pip install -r requirements-baseline.txt
+            python -m pip install -r requirements-baseline.lock --require-hashes
+            python scripts/check_baseline_lock.py --env
           else
-            pip install -r requirements.txt
+            python -m pip install -r requirements.txt
           fi
           mkdir -p out
-          pip freeze > out/dependencies.txt
-      - name: Classifier tests
+          python -m pip freeze > out/dependencies.txt
+      - name: Classifier and boundary tests
         run: python -m unittest discover -s tests
+      - name: Record SDK version
+        id: sdk
+        run: |
+          version=$(python -c "from importlib.metadata import version; print(version('mcp'))")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Run and classify complete fault suite
         shell: bash
         run: |
           set +e
-          python -m fault_lab.run --out out
+          python -m fault_lab.run --out out --repeats 3 --profile "${{ matrix.profile }}"
           status=$?
+          python scripts/classify_report.py out/report.json --runner-exit "$status" --repeats 3
+          class_status=$?
+          publish_status=0
+          if [ -f out/report.json ]; then
+            if [ "${{ matrix.profile }}" = baseline ]; then
+              python scripts/publish_versions.py out/report.json --lock requirements-baseline.lock --out out/versions.md
+            else
+              python scripts/publish_versions.py out/report.json --out out/versions.md
+            fi
+            publish_status=$?
+          fi
           set -e
-          python scripts/classify_report.py out/report.json --runner-exit "$status"
+          if [ "$publish_status" -ne 0 ]; then
+            exit "$publish_status"
+          fi
+          if [ "$class_status" -ne 0 ]; then
+            exit "$class_status"
+          fi
+          if [ "$status" -gt 1 ]; then
+            exit "$status"
+          fi
       - name: Publish evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mcp-${{ matrix.profile }}-${{ github.sha }}
+          name: mcp-${{ matrix.profile }}-${{ steps.sdk.outputs.version }}-${{ github.sha }}
           path: out/
+          retention-days: 30
+  compare:
+    needs: fault-suite
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mcp-*
+          path: artifacts
+      - name: Compare exact SDK versions
+        run: python scripts/compare_reports.py artifacts --out comparison.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-comparison-${{ github.sha }}
+          path: comparison.md
           retention-days: 30

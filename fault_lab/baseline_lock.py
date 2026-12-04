@@ -1,0 +1,85 @@
+"""Read and check the reproducible baseline lockfile."""
+
+from __future__ import annotations
+
+import re
+from importlib.metadata import distributions
+
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+
+IGNORED_DISTRIBUTIONS = {"pip", "setuptools", "wheel", "pkg-resources", "uv"}
+
+
+def parse_direct_requirements(text: str) -> dict[str, SpecifierSet]:
+    found: dict[str, SpecifierSet] = {}
+    for line in text.splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body or body.startswith("-"):
+            continue
+        requirement = Requirement(body)
+        found[canonicalize_name(requirement.name)] = requirement.specifier
+    return found
+
+
+def _logical_lines(text: str) -> list[str]:
+    logical: list[str] = []
+    buffer: list[str] = []
+    for line in text.splitlines():
+        if line.rstrip().endswith("\\"):
+            buffer.append(line.rstrip()[:-1])
+            continue
+        buffer.append(line)
+        logical.append(" ".join(part.strip() for part in buffer))
+        buffer = []
+    if buffer:
+        logical.append(" ".join(part.strip() for part in buffer))
+    return logical
+
+
+def parse_lock(text: str) -> dict[str, dict[str, object]]:
+    pinned: dict[str, dict[str, object]] = {}
+    for raw in _logical_lines(text):
+        body = raw.split("#", 1)[0].strip()
+        if not body:
+            continue
+        parts = body.split()
+        requirement = parts[0]
+        hashes: list[str] = []
+        for part in parts[1:]:
+            if not part.startswith("--hash="):
+                raise ValueError(f"unexpected lock token {part}")
+            hashes.append(part.split("=", 1)[1])
+        if "==" not in requirement or re.search(r"(>=|<=|~=|!=|>|<)", requirement):
+            raise ValueError(f"lock entry is not an exact pin: {requirement}")
+        name, version = requirement.split("==", 1)
+        name = canonicalize_name(re.sub(r"\[.*\]", "", name))
+        if name in pinned:
+            raise ValueError(f"duplicate pin {name}")
+        if not hashes or any(not item.startswith("sha256:") for item in hashes):
+            raise ValueError(f"{name} is missing sha256 hashes")
+        pinned[name] = {"version": version, "hashes": hashes}
+    if not pinned:
+        raise ValueError("lockfile has no pins")
+    return pinned
+
+
+def environment_mismatches(pinned: dict[str, dict[str, object]]) -> list[str]:
+    installed: dict[str, str] = {}
+    for dist in distributions():
+        name = canonicalize_name(dist.metadata["Name"])
+        if name in IGNORED_DISTRIBUTIONS:
+            continue
+        installed[name] = dist.version
+    problems: list[str] = []
+    for name, item in sorted(pinned.items()):
+        locked = str(item["version"])
+        if name not in installed:
+            problems.append(f"missing {name}=={locked}")
+        elif installed[name] != locked:
+            problems.append(f"{name} installed {installed[name]} != lock {locked}")
+    for name, version in sorted(installed.items()):
+        if name not in pinned:
+            problems.append(f"unlocked extra {name}=={version}")
+    return problems

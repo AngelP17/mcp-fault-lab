@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import socket
 import sys
 import time
 from dataclasses import asdict
-from importlib.metadata import version
+from importlib.metadata import distributions, version
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +36,10 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from .baseline_lock import IGNORED_DISTRIBUTIONS
 from .chaos_proxy import ChaosProxy
-from .scenarios import SCENARIOS, Scenario
+from .evidence import aggregate_runs
+from .scenarios import CATALOG, Scenario
 from .server import CRASH_SECRET, build_server
 
 EXPORTER = InMemorySpanExporter()
@@ -207,8 +211,21 @@ def evaluate(sc: Scenario, r: dict[str, Any]) -> list[dict[str, str]]:
     oc = r.get("outcome")
     exc = r.get("exception") or {}
 
+    if r.get("lifecycle_timeout"):
+        out.append(chk("FAIL", "lifecycle_timeout", str(r["lifecycle_timeout"])))
+        return out
+
+    if r.get("resource_leak"):
+        out.append(chk("FAIL", "resource_leak", str(r["resource_leak"])))
+    if r.get("resource_warning"):
+        out.append(chk("WARN", "session_resources_linger", str(r["resource_warning"])))
+
     if sc.fault is not None and not r.get("fault_applied"):
         out.append(chk("FAIL", "fault_not_applied", "harness problem: proxy never saw the tools/call"))
+
+    if sc.lifecycle and not r.get("closed_session_rejected", False):
+        out.append(chk("FAIL", "closed_session_still_usable",
+                       "the client session stayed usable after the context manager exited"))
 
     if r.get("client_context_error"):
         leaf = r["client_context_error"]
@@ -262,10 +279,13 @@ def evaluate(sc: Scenario, r: dict[str, Any]) -> list[dict[str, str]]:
             out.append(chk("INFO", "http_span_status", f"HTTP span status codes in trace: {codes}"))
 
     if not r.get("recovered", False):
-        out.append(chk("WARN", "session_not_recovered",
-                       f"same session failed after the fault cleared: {r.get('recovery')}"))
+        level = "FAIL" if sc.lifecycle else "WARN"
+        detail = (f"session boundary failed: {r.get('recovery')}" if sc.lifecycle
+                  else f"same session failed after the fault cleared: {r.get('recovery')}")
+        out.append(chk(level, "session_not_recovered", detail))
     if not r.get("teardown_clean"):
-        out.append(chk("WARN", "teardown_hang", "closing the client did not finish within the budget"))
+        level = "FAIL" if sc.lifecycle else "WARN"
+        out.append(chk(level, "teardown_hang", "closing the client did not finish within the budget"))
     return out
 
 
@@ -304,6 +324,13 @@ def write_report(out_dir: Path, runs: list[dict[str, Any]], cross: list[dict[str
         flags = " ".join(f"{LEVEL_ICON[c['level']]}{c['check']}" for c in r["checks"]) or "✅"
         L.append(f"| {r['scenario']} | {r['mode']} | {r['expect']} | {r.get('outcome')} | {r.get('elapsed_s')}s "
                  f"| {'yes' if r.get('recovered') else 'NO'} | {flags} |")
+    flakes = [row for row in aggregate_runs(runs, lambda run: "PASS") if row["flake_rate"]]
+    L += ["", "## Flake rates", ""]
+    if not flakes:
+        L.append(f"No outcome or FAIL-check disagreement across {meta.get('repeats', 1)} repeat(s).")
+    for row in flakes:
+        L.append(f"- **{row['scenario']}** mode={row['mode']}: flake rate {row['flake_rate']:.3f} "
+                 f"over {row['repeats']} repeats, outcomes {row['outcomes']}")
     L += ["", "## Findings", ""]
     items = [(c, None) for c in cross] + [(c, r) for r in runs for c in r["checks"] if c["level"] != "INFO"]
     if not items:
@@ -333,6 +360,15 @@ async def amain(args: argparse.Namespace) -> int:
     logging.getLogger().addHandler(logs)
     setup_tracing(args.otlp)
 
+    if args.repeats < 1:
+        print("--repeats must be >= 1", file=sys.stderr)
+        return 2
+    chosen = [s for s in CATALOG if not args.only or s.id in args.only]
+    if args.only and len(chosen) != len(args.only):
+        known = {s.id for s in CATALOG}
+        print(f"unknown scenario(s): {sorted(set(args.only) - known)}", file=sys.stderr)
+        return 2
+
     up_port, px_port = free_port(), free_port()
     mcp_server = build_server()
     up = await serve(mcp_server.streamable_http_app(), up_port, "on")
@@ -340,21 +376,22 @@ async def amain(args: argparse.Namespace) -> int:
     px = await serve(proxy, px_port, "off")
     url = f"http://127.0.0.1:{px_port}/mcp"
 
-    chosen = [s for s in SCENARIOS if not args.only or s.id in args.only]
-    if args.only and len(chosen) != len(args.only):
-        known = {s.id for s in SCENARIOS}
-        print(f"unknown scenario(s): {sorted(set(args.only) - known)}", file=sys.stderr)
-        return 2
+    from .lifecycle import run_lifecycle
 
     runs = []
     try:
-        for mode in args.modes:
-            for sc in chosen:
-                r = await run_scenario(sc, mode, url, proxy, logs, args.hang_budget)
-                worst = max((c["level"] for c in r["checks"]), key=["INFO", "WARN", "FAIL"].index, default="ok")
-                print(f"{mode:7} {sc.id:26} expect={sc.expect:10} got={r.get('outcome'):10} "
-                      f"{r.get('elapsed_s')}s  {worst}", flush=True)
-                runs.append(r)
+        for repeat in range(args.repeats):
+            for mode in args.modes:
+                for sc in chosen:
+                    if sc.lifecycle:
+                        r = await run_lifecycle(sc, mode, url, proxy, args.hang_budget)
+                    else:
+                        r = await run_scenario(sc, mode, url, proxy, logs, args.hang_budget)
+                    r["repeat"] = repeat
+                    worst = max((c["level"] for c in r["checks"]), key=["INFO", "WARN", "FAIL"].index, default="ok")
+                    print(f"{mode:7} {sc.id:26} repeat={repeat} expect={sc.expect:10} got={r.get('outcome'):10} "
+                          f"{r.get('elapsed_s')}s  {worst}", flush=True)
+                    runs.append(r)
     finally:
         for s in (px, up):
             s.should_exit = True
@@ -362,10 +399,17 @@ async def amain(args: argparse.Namespace) -> int:
         await asyncio.sleep(0.3)
 
     cross = cross_checks(runs)
+    lock_path = Path("requirements-baseline.lock")
+    reproducible = args.profile == "baseline" and lock_path.is_file()
     meta = {"mcp": version("mcp"), "otel": version("opentelemetry-sdk"),
             "python": sys.version.split()[0], "ran_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-            "commit": __import__("os").environ.get("GITHUB_SHA", "local-unrecorded"),
-            "modes": args.modes, "hang_budget_s": args.hang_budget,
+            "commit": os.environ.get("GITHUB_SHA", "local-unrecorded"),
+            "modes": args.modes, "hang_budget_s": args.hang_budget, "repeats": args.repeats,
+            "profile": args.profile, "sdk_scope": "MCP Python SDK only", "cross_sdk": False,
+            "reproducible": reproducible,
+            "lockfile": lock_path.as_posix() if reproducible else None,
+            "lock_sha256": hashlib.sha256(lock_path.read_bytes()).hexdigest() if reproducible else None,
+            "distributions": _installed_distributions(),
             "scenarios": [asdict(s) for s in chosen]}
     write_report(out_dir, runs, cross, meta)
     fails = sum(c["level"] == "FAIL" for r in runs for c in r["checks"])
@@ -374,12 +418,26 @@ async def amain(args: argparse.Namespace) -> int:
     return 1 if fails else 0
 
 
+def _installed_distributions() -> dict[str, str]:
+    from packaging.utils import canonicalize_name
+
+    found = {}
+    for dist in distributions():
+        name = canonicalize_name(dist.metadata["Name"])
+        if name not in IGNORED_DISTRIBUTIONS:
+            found[name] = dist.version
+    return dict(sorted(found.items()))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--only", nargs="*", help="scenario ids to run (default: all)")
     p.add_argument("--modes", nargs="*", default=["auto", "legacy"],
                    help="Client protocol modes: auto (modern, 2026-07-28 when available) and/or legacy")
     p.add_argument("--hang-budget", type=float, default=6.0, help="seconds before a call counts as hung")
+    p.add_argument("--repeats", type=int, default=1, help="run each scenario this many times and report flake rates")
+    p.add_argument("--profile", default=os.environ.get("FAULT_LAB_PROFILE", "unspecified"),
+                   help="baseline uses the lockfile and is the reproducible claim; latest is a floating canary")
     p.add_argument("--out", default="out", help="output directory")
     p.add_argument("--otlp", default=None, help="OTLP/HTTP endpoint, e.g. http://localhost:4318")
     sys.exit(asyncio.run(amain(p.parse_args())))

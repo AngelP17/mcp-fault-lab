@@ -27,6 +27,7 @@ class Scenario:
     fault: Fault | None = None
     read_timeout: float | None = None
     http_status: int | None = None  # status the caller ideally gets to see
+    lifecycle: str | None = None  # cancellation / session-boundary probe, not a proxy fault
 
     def __post_init__(self) -> None:
         if self.fault is not None and self.fault.kind in ("http", "http_jsonrpc"):
@@ -65,3 +66,16 @@ SCENARIOS: list[Scenario] = [
     Scenario("html_200", "200 text/html (captive portal / bad ingress)", "error", fault=Fault("html_200")),
     Scenario("empty_200", "200 application/json with empty body", "error", fault=Fault("empty_200")),
 ]
+
+# Session boundaries for the Python SDK client. Kept separate from the network-fault
+# catalog so a transport claim is not confused with a lifecycle claim.
+LIFECYCLE: list[Scenario] = [
+    Scenario("cancel_inflight", "Cancel an in-flight tool call and keep the session usable", "cancelled",
+             lifecycle="cancel_inflight"),
+    Scenario("cancel_stalled_session", "Cancel a session blocked on a stalled response and open another", "cancelled",
+             fault=Fault("stall"), lifecycle="cancel_stalled_session"),
+    Scenario("reopen_session", "Close a session, reject further use, and open another", "ok",
+             lifecycle="reopen_session"),
+]
+
+CATALOG: list[Scenario] = SCENARIOS + LIFECYCLE

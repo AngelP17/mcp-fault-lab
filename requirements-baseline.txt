@@ -1,3 +1,6 @@
+# Direct dependencies for the reproducible baseline.
+# Transitive pins, with hashes, are in requirements-baseline.lock.
+# Install that lockfile: pip install -r requirements-baseline.lock --require-hashes
 mcp==2.3.0
 uvicorn>=0.30
 opentelemetry-sdk>=1.40
