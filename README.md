@@ -1,5 +1,11 @@
 # mcp-fault-lab
 
+[![MCP regression evidence](https://github.com/AngelP17/mcp-fault-lab/actions/workflows/regression.yml/badge.svg?branch=main)](https://github.com/AngelP17/mcp-fault-lab/actions/workflows/regression.yml)
+[![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](requirements-baseline.lock)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+**Upstream impact:** the transport-error variants and standalone repro from this harness are posted on [modelcontextprotocol/python-sdk #3522](https://github.com/modelcontextprotocol/python-sdk/issues/3522#issuecomment-6307312577). See [Results](#results-on-mcp-230-2026-10-20).
+
 Runs the MCP Python SDK client through real network failures with OpenTelemetry tracing on, and reports what breaks. Everything is synthetic: a toy MCP server, a fault-injecting proxy, no real data.
 
 ```
