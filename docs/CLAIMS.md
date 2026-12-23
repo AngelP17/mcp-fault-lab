@@ -1,6 +1,6 @@
 # Claim-to-proof matrix
 
-Scope is the MCP Python SDK (`mcp` on PyPI) and this synthetic harness. The portfolio describes the lab as Python, the MCP SDK, OpenTelemetry, and HTTP, and the upstream evidence is a python-sdk issue. Cross-SDK compatibility is not claimed. Real-model adversarial evaluation is a later tranche; `fault_lab/agent_security.py` stays a synthetic dispatcher reference.
+Scope is the MCP Python SDK (`mcp` on PyPI) and this synthetic harness. The lab uses Python, the MCP SDK, OpenTelemetry and HTTP, and the upstream evidence is a python-sdk issue. Cross-SDK compatibility is not claimed. Real-model adversarial evaluation is a later tranche; `fault_lab/agent_security.py` stays a synthetic dispatcher reference.
 
 | Claim | Evidence |
 |---|---|

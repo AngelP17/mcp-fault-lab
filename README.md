@@ -65,7 +65,7 @@ The scheduled run on 2026-12-21 compared the 2.3.0 baseline with mcp 2.4.0, the 
 
 ## Rules
 
-- Synthetic servers and data only. Never point this at employer systems or paste employer code into a repro.
+- Synthetic servers and data only. Never point this at production systems or paste private code into a repro.
 - Before filing: re-run on `main`, search open and closed issues for the symptom, reduce to a standalone repro.
 - If it's already reported, add evidence to the existing issue instead of opening a duplicate.
 
