@@ -1,6 +1,6 @@
 """Synthetic MCP server used as the upstream behind the chaos proxy.
 
-Every tool here is deliberately boring and synthetic. No real data, no employer
+Every tool here is deliberately boring and synthetic. No real data, no private
 code: the point is to exercise the SDK's transport and error paths, not the tools.
 """
 

@@ -52,7 +52,7 @@ Handled well: truncated SSE, HTML or empty JSON bodies, JSON-RPC error bodies on
 
 ## Rules
 
-- Synthetic servers and data only. Never point this at employer systems or paste employer code into a repro.
+- Synthetic servers and data only. Never point this at production systems or paste private code into a repro.
 - Before filing: re-run on `main`, search open and closed issues for the symptom, reduce to a standalone repro.
 - If it's already reported, add evidence to the existing issue instead of opening a duplicate.
 
