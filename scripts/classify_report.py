@@ -10,16 +10,27 @@ if str(ROOT) not in sys.path:
 
 from fault_lab.evidence import aggregate_runs, execution_error
 
-KNOWN = {("truncate_json", "transport_error_kills_client"): "https://github.com/modelcontextprotocol/python-sdk/issues/3522"}
+# (scenario, mode or None for any, check) -> upstream issue. lost_reply reaches the same defect only in auto
+# mode, where the server answers with application/json; in legacy mode it answers with SSE.
+ISSUE_3522 = "https://github.com/modelcontextprotocol/python-sdk/issues/3522"
+KNOWN = {
+    ("truncate_json", None, "transport_error_kills_client"): ISSUE_3522,
+    ("lost_reply", "auto", "transport_error_kills_client"): ISSUE_3522,
+}
 # auto + legacy for every network scenario and every lifecycle probe.
-DEFAULT_EXPECTED_RUNS = 46
+DEFAULT_EXPECTED_RUNS = 48
+
+
+def known_failures(run):
+    return {check: url for (scenario, mode, check), url in KNOWN.items()
+            if scenario == run["scenario"] and mode in (None, run.get("mode"))}
 
 
 def classify(run):
     failures = {c["check"] for c in run["checks"] if c["level"] == "FAIL"}
     if "fault_not_applied" in failures or not run.get("outcome"):
         return "ERROR"
-    expected = {check for scenario, check in KNOWN if scenario == run["scenario"]}
+    expected = set(known_failures(run))
     if failures - expected:
         return "FAIL"
     if failures:
@@ -58,7 +69,7 @@ def main():
              "| Scenario | Mode | Expected | Outcomes | Flake rate | Verdict | Issue |",
              "|---|---|---|---|---|---|---|"]
     for r in rows:
-        issue = next((url for (scenario, _), url in KNOWN.items() if scenario == r["scenario"]), "")
+        issue = next(iter(known_failures(r).values()), "")
         lines.append(
             f"| {r['scenario']} | {r['mode']} | {r['expect']} | {r['outcomes']} | {r['flake_rate']:.3f} | {r['verdict']} | {issue} |"
         )

@@ -19,6 +19,7 @@ import os
 import socket
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict
 from importlib.metadata import distributions, version
 from pathlib import Path
@@ -40,7 +41,7 @@ from .baseline_lock import IGNORED_DISTRIBUTIONS
 from .chaos_proxy import ChaosProxy
 from .evidence import aggregate_runs
 from .scenarios import CATALOG, Scenario
-from .server import CRASH_SECRET, build_server
+from .server import CRASH_SECRET, WRITES, build_server
 
 EXPORTER = InMemorySpanExporter()
 
@@ -144,6 +145,7 @@ async def run_scenario(sc: Scenario, mode: str, url: str, proxy: ChaosProxy,
     proxy.applied.clear()
     EXPORTER.clear()
     logs.records.clear()
+    WRITES.clear()
     teardown_clean = False
     target_spans: list[dict[str, Any]] = []
     t0 = time.perf_counter()
@@ -183,6 +185,9 @@ async def run_scenario(sc: Scenario, mode: str, url: str, proxy: ChaosProxy,
         run["logged_errors"] = [f"{r.name}: {r.getMessage()[:160]}" for r in logs.records]
         target_spans = target_spans or [span_dict(s) for s in EXPORTER.get_finished_spans()]
     proxy.fault = None
+    if sc.tool == "record_write":
+        # Counted after recovery and teardown, so a resend at any point in the session shows up.
+        run["executions"] = len(WRITES)
 
     # Late-finishing spans (e.g. the server span of a stalled call) arrive after teardown.
     late = [span_dict(s) for s in EXPORTER.get_finished_spans()]
@@ -206,6 +211,12 @@ def chk(level: str, name: str, detail: str) -> dict[str, str]:
     return {"level": level, "check": name, "detail": detail}
 
 
+def _leaf(exc: dict[str, Any]) -> dict[str, Any]:
+    while exc.get("group"):
+        exc = exc["group"][0]
+    return exc
+
+
 def evaluate(sc: Scenario, r: dict[str, Any]) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     oc = r.get("outcome")
@@ -223,14 +234,20 @@ def evaluate(sc: Scenario, r: dict[str, Any]) -> list[dict[str, str]]:
     if sc.fault is not None and not r.get("fault_applied"):
         out.append(chk("FAIL", "fault_not_applied", "harness problem: proxy never saw the tools/call"))
 
+    if sc.fault is not None and sc.fault.kind == "lost_reply" and r.get("fault_applied"):
+        n = r.get("executions", 0)
+        if n == 0:
+            out.append(chk("FAIL", "fault_not_applied", "harness problem: the write never ran, so no reply was lost"))
+        elif n > 1:
+            out.append(chk("FAIL", "duplicate_execution",
+                           f"one call_tool ran the write {n} times: the call was resent after its reply was lost"))
+
     if sc.lifecycle and not r.get("closed_session_rejected", False):
         out.append(chk("FAIL", "closed_session_still_usable",
                        "the client session stayed usable after the context manager exited"))
 
     if r.get("client_context_error"):
-        leaf = r["client_context_error"]
-        while leaf.get("group"):
-            leaf = leaf["group"][0]
+        leaf = _leaf(r["client_context_error"])
         out.append(chk("FAIL", "transport_error_kills_client",
                        f"a fault on ONE request escaped `async with Client` as {leaf['type']}: {leaf['message'][:160]} "
                        f"(the call itself ended as {oc!r}); the whole session is gone instead of that call failing"))
@@ -307,6 +324,48 @@ def cross_checks(runs: list[dict[str, Any]]) -> list[dict[str, str]]:
     return out
 
 
+def lost_reply_rows(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What ran on the server versus what the caller was told, per mode.
+
+    `same_as_answered_failure` lists the scenarios where the gateway or server did answer
+    with an error and the caller got the same exception type, code and data. Message text
+    is left out: it is wording, not something a retry policy can rely on. None means no
+    answered failure was in this run, so nothing was compared.
+    """
+    kinds = {s.id: s.fault.kind for s in CATALOG if s.fault}
+
+    def seen(r: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        escaped = r.get("client_context_error")
+        return bool(escaped), _leaf(escaped or r.get("exception") or {})
+
+    def signature(r: dict[str, Any]) -> tuple[Any, ...]:
+        escaped, e = seen(r)
+        return (escaped, e.get("type"), e.get("code"), json.dumps(e.get("data"), default=str))
+
+    def describe(r: dict[str, Any]) -> str:
+        escaped, e = seen(r)
+        if not e:
+            return str(r.get("outcome"))
+        code = f" code={e['code']}" if "code" in e else ""
+        return f"{e['type']}{code} {e.get('rpc_message') or e['message']!r}{', escaped the client' if escaped else ''}"
+
+    counts: Counter[tuple[Any, ...]] = Counter()
+    first: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for r in runs:
+        if kinds.get(r["scenario"]) == "lost_reply":
+            key = (r["scenario"], r["mode"], r.get("executions"), describe(r))
+            counts[key] += 1
+            first.setdefault(key, r)
+    rows = []
+    for key, n in counts.items():
+        scenario, mode, executions, caller_saw = key
+        answered = [r for r in runs if r["mode"] == mode and kinds.get(r["scenario"]) in ("http", "http_jsonrpc")]
+        same = sorted({r["scenario"] for r in answered if signature(r) == signature(first[key])})
+        rows.append({"scenario": scenario, "mode": mode, "runs": n, "executions": executions,
+                     "caller_saw": caller_saw, "same_as_answered_failure": same if answered else None})
+    return rows
+
+
 # --------------------------------------------------------------------------- report
 
 
@@ -315,8 +374,9 @@ LEVEL_ICON = {"FAIL": "❌", "WARN": "⚠️", "INFO": "ℹ️"}
 
 def write_report(out_dir: Path, runs: list[dict[str, Any]], cross: list[dict[str, str]], meta: dict[str, Any]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "report.json").write_text(json.dumps({"meta": meta, "cross_checks": cross, "runs": runs},
-                                                     indent=2, default=str))
+    lost = lost_reply_rows(runs)
+    (out_dir / "report.json").write_text(json.dumps({"meta": meta, "cross_checks": cross, "lost_replies": lost,
+                                                     "runs": runs}, indent=2, default=str))
     L = [f"# MCP fault lab report", "",
          f"mcp {meta['mcp']} · opentelemetry-sdk {meta['otel']} · Python {meta['python']} · {meta['ran_at']}", "",
          "| scenario | mode | expect | got | time | recovered | flags |", "|---|---|---|---|---|---|---|"]
@@ -331,6 +391,17 @@ def write_report(out_dir: Path, runs: list[dict[str, Any]], cross: list[dict[str
     for row in flakes:
         L.append(f"- **{row['scenario']}** mode={row['mode']}: flake rate {row['flake_rate']:.3f} "
                  f"over {row['repeats']} repeats, outcomes {row['outcomes']}")
+    if lost:
+        L += ["", "## Lost replies", "",
+              "The tool finished on the server and the connection dropped before its reply. The last column lists "
+              "scenarios where the gateway or server answered with an error and the caller got the same exception "
+              "type, code and data.", "",
+              "| scenario | mode | runs | times the write ran | caller saw | same as an answered failure |",
+              "|---|---|---|---|---|---|"]
+        for row in lost:
+            same = row["same_as_answered_failure"]
+            L.append(f"| {row['scenario']} | {row['mode']} | {row['runs']} | {row['executions']} | {row['caller_saw']} "
+                     f"| {'not compared' if same is None else ', '.join(same) or 'none'} |")
     L += ["", "## Findings", ""]
     items = [(c, None) for c in cross] + [(c, r) for r in runs for c in r["checks"] if c["level"] != "INFO"]
     if not items:

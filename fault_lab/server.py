@@ -14,6 +14,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 # do NOT leak to the client (the SDK documents that they shouldn't).
 CRASH_SECRET = "synthetic-crash-detail-7f3a"
 
+# One entry per execution of `record_write`, appended by the server itself, so the
+# runner can tell what really ran regardless of what the caller was told.
+WRITES: list[str] = []
+
 
 def build_server() -> MCPServer:
     mcp = MCPServer("fault-lab", version="0.1.0")
@@ -43,5 +47,11 @@ def build_server() -> MCPServer:
     def big(kb: int) -> str:
         """Return a payload of roughly `kb` kilobytes."""
         return "x" * (kb * 1024)
+
+    @mcp.tool()
+    def record_write() -> str:
+        """Stand-in for a non-idempotent write: every execution leaves an entry in WRITES."""
+        WRITES.append("write")
+        return f"write {len(WRITES)}"
 
     return mcp

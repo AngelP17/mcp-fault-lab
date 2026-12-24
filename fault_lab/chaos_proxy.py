@@ -38,6 +38,7 @@ class Fault:
       slow          -> wait `delay` seconds, then forward normally
       truncate_sse  -> start a 200 SSE response, then drop the connection
       truncate_json -> start a 200 JSON response with a short body, then drop
+      lost_reply    -> forward, read the whole reply, relay only its status and headers, then drop
       garbage_json  -> 200 application/json whose body is HTML
       html_200      -> 200 text/html (captive portal / misrouted ingress)
       empty_200     -> 200 application/json with an empty body
@@ -111,6 +112,16 @@ class ChaosProxy:
                         "headers": [(b"content-type", b"application/json"), (b"content-length", b"200")]})
             await send({"type": "http.response.body", "body": b'{"jsonrpc":"2.0","id":', "more_body": True})
             raise ConnectionAbortedError("fault_lab: synthetic drop mid-JSON")
+        elif k == "lost_reply":
+            # Reading the body first is the point: the tool has finished before the drop.
+            resp = await self._open_upstream(scope, body)
+            try:
+                await resp.aread()
+            finally:
+                await resp.aclose()
+            await send({"type": "http.response.start", "status": resp.status_code, "headers": _reply_headers(resp)})
+            await send({"type": "http.response.body", "body": b"", "more_body": True})
+            raise ConnectionAbortedError("fault_lab: synthetic drop after the upstream replied")
         elif k == "garbage_json":
             await _respond(send, 200, b"<html><body>502 Bad Gateway</body></html>", "application/json")
         elif k == "html_200":
@@ -122,19 +133,25 @@ class ChaosProxy:
 
     # -- passthrough ----------------------------------------------------------
 
-    async def _forward(self, scope, body: bytes, send) -> None:
+    async def _open_upstream(self, scope, body: bytes) -> httpx2.Response:
         path = scope["path"] + (("?" + scope["query_string"].decode()) if scope.get("query_string") else "")
         headers = [(k.decode(), v.decode()) for k, v in scope["headers"] if k.decode().lower() not in HOP_BY_HOP]
         req = self.client().build_request(scope["method"], self.upstream + path, headers=headers, content=body)
-        resp = await self.client().send(req, stream=True)
+        return await self.client().send(req, stream=True)
+
+    async def _forward(self, scope, body: bytes, send) -> None:
+        resp = await self._open_upstream(scope, body)
         try:
-            out_headers = [(k.encode(), v.encode()) for k, v in resp.headers.items() if k.lower() not in HOP_BY_HOP]
-            await send({"type": "http.response.start", "status": resp.status_code, "headers": out_headers})
+            await send({"type": "http.response.start", "status": resp.status_code, "headers": _reply_headers(resp)})
             async for chunk in resp.aiter_raw():
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             await resp.aclose()
+
+
+def _reply_headers(resp: httpx2.Response) -> list[tuple[bytes, bytes]]:
+    return [(k.encode(), v.encode()) for k, v in resp.headers.items() if k.lower() not in HOP_BY_HOP]
 
 
 async def _stall_until_disconnect(receive) -> None:
