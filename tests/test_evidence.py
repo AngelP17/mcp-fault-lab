@@ -3,11 +3,13 @@ import unittest
 from fault_lab.evidence import aggregate_runs, compare_aggregated, execution_error, flake_rate
 from fault_lab.scenarios import LIFECYCLE, SCENARIOS
 from scripts.classify_report import DEFAULT_EXPECTED_RUNS, classify
+from scripts.compare_reports import render
 
 
-def _run(scenario, outcome, checks, mode="auto"):
+def _run(scenario, outcome, checks, mode="auto", **session):
     return {
         "scenario": scenario,
+        **session,
         "mode": mode,
         "outcome": outcome,
         "checks": [{"check": name, "level": level} for level, name in checks],
@@ -81,3 +83,25 @@ class CompareTests(unittest.TestCase):
         report = compare_aggregated(self._meta("2.3.0", "2026-12-04"), left, self._meta("2.3.1", "2026-12-04"), right)
         self.assertEqual(len(report["regressions"]), 1)
         self.assertEqual(report["unchanged"], [])
+
+    def _pair(self, after, before={"recovered": True, "teardown_clean": True}):
+        rows = [aggregate_runs([_run("http_503", "error", [], **state)] * 3, classify) for state in (before, after)]
+        return compare_aggregated(self._meta("2.3.0", "2026-12-04"), rows[0], self._meta("2.4.1", "2026-12-24"), rows[1])
+
+    def test_a_session_that_stops_recovering_is_a_regression_although_the_verdict_stays_pass(self):
+        for key in ("recovered", "teardown_clean"):
+            with self.subTest(key=key):
+                report = self._pair({"recovered": True, "teardown_clean": True, key: False})
+                self.assertEqual(report["regressions"], [
+                    {"scenario": "http_503", "mode": "auto", "left": "PASS", "right": "PASS", "lost": [key]}])
+                self.assertIn(f"no longer {key}", render(report))
+
+    def test_a_session_that_starts_recovering_is_an_improvement(self):
+        lost = {"recovered": False, "teardown_clean": True}
+        report = self._pair({"recovered": True, "teardown_clean": True}, before=lost)
+        self.assertEqual((len(report["improvements"]), report["regressions"]), (1, []))
+        self.assertEqual(self._pair(lost, before=lost)["regressions"], [])
+
+    def test_recovery_that_comes_and_goes_is_a_flake(self):
+        runs = [_run("http_503", "error", [], recovered=r, teardown_clean=True) for r in (True, True, False)]
+        self.assertEqual(aggregate_runs(runs, classify)[0]["verdict"], "FLAKY")
