@@ -12,6 +12,7 @@ from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 LOCK_RUNTIME = ("CPython 3.13", "Linux", "x86_64")
+LOCK_GLIBC = (2, 28)
 IGNORED_DISTRIBUTIONS = {"pip", "setuptools", "wheel", "pkg-resources", "uv"}
 
 
@@ -72,7 +73,12 @@ def runtime_mismatches() -> list[str]:
     """The lock was resolved for one interpreter and platform. Pinned versions elsewhere are other builds."""
     running = (f"{platform.python_implementation()} {sys.version_info.major}.{sys.version_info.minor}",
                platform.system(), platform.machine())
-    return [f"running on {got}, the lock is for {want}" for got, want in zip(running, LOCK_RUNTIME) if got != want]
+    problems = [f"running on {got}, the lock is for {want}" for got, want in zip(running, LOCK_RUNTIME) if got != want]
+    libc, version = platform.libc_ver()
+    if running[1] == "Linux" and (libc != "glibc" or tuple(map(int, version.split(".")[:2])) < LOCK_GLIBC):
+        problems.append(f"running on {f'{libc} {version}'.strip() or 'an unknown libc'}, "
+                        f"the lock is for glibc {'.'.join(map(str, LOCK_GLIBC))} or newer")
+    return problems
 
 
 def environment_mismatches(pinned: dict[str, dict[str, object]]) -> list[str]:

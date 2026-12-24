@@ -34,15 +34,17 @@ class BaselineLockTests(unittest.TestCase):
             parse_lock("uvicorn==0.55.0\n")
 
     def test_another_interpreter_or_machine_is_not_what_was_locked(self):
-        def runtime(python="CPython", version=(3, 13), system="Linux", machine="x86_64"):
+        def runtime(python="CPython", version=(3, 13), system="Linux", machine="x86_64", libc=("glibc", "2.39")):
             info = mock.Mock(major=version[0], minor=version[1])
             with (mock.patch("platform.python_implementation", return_value=python),
-                  mock.patch("platform.system", return_value=system), mock.patch("platform.machine", return_value=machine),
+                  mock.patch("platform.libc_ver", return_value=libc), mock.patch("platform.system", return_value=system), mock.patch("platform.machine", return_value=machine),
                   mock.patch("fault_lab.baseline_lock.sys", mock.Mock(version_info=info))):
                 return runtime_mismatches()
 
         self.assertEqual(runtime(), [])
-        for change in ({"python": "PyPy"}, {"version": (3, 12)}, {"system": "Darwin"}, {"machine": "aarch64"}):
+        self.assertEqual(runtime(libc=("glibc", "2.28")), [])
+        for change in ({"python": "PyPy"}, {"version": (3, 12)}, {"system": "Darwin"}, {"machine": "aarch64"},
+                       {"libc": ("glibc", "2.27")}, {"libc": ("", "")}):
             with self.subTest(change=change):
                 self.assertEqual(len(runtime(**change)), 1)
 
