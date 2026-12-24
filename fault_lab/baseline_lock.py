@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import platform
 import re
+import sys
 from importlib.metadata import distributions
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
+LOCK_RUNTIME = ("CPython 3.13", "Linux", "x86_64")
 IGNORED_DISTRIBUTIONS = {"pip", "setuptools", "wheel", "pkg-resources", "uv"}
 
 
@@ -63,6 +66,13 @@ def parse_lock(text: str) -> dict[str, dict[str, object]]:
     if not pinned:
         raise ValueError("lockfile has no pins")
     return pinned
+
+
+def runtime_mismatches() -> list[str]:
+    """The lock was resolved for one interpreter and platform. Pinned versions elsewhere are other builds."""
+    running = (f"{platform.python_implementation()} {sys.version_info.major}.{sys.version_info.minor}",
+               platform.system(), platform.machine())
+    return [f"running on {got}, the lock is for {want}" for got, want in zip(running, LOCK_RUNTIME) if got != want]
 
 
 def environment_mismatches(pinned: dict[str, dict[str, object]]) -> list[str]:
