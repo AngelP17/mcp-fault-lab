@@ -8,6 +8,11 @@ from typing import Any, Callable
 SEVERITY = {"PASS": 0, "XPASS": 0, "XFAIL": 1, "FLAKY": 2, "FAIL": 3, "ERROR": 4}
 
 
+# What happened to the session around the faulted call. The checks report a loss as WARN, so the
+# verdict alone does not carry it.
+SESSION_KEYS = ("recovered", "teardown_clean")
+
+
 def flake_rate(values: list[Any]) -> float:
     if not values:
         raise ValueError("flake rate needs at least one observation")
@@ -15,13 +20,13 @@ def flake_rate(values: list[Any]) -> float:
     return (len(values) - top) / len(values)
 
 
-def signature(run: dict[str, Any]) -> tuple[Any, tuple[tuple[str, str], ...]]:
+def signature(run: dict[str, Any]) -> tuple[Any, ...]:
     checks = tuple(sorted(
         (c["level"], c["check"])
         for c in run.get("checks") or []
         if c["level"] == "FAIL"
     ))
-    return (run.get("outcome"), checks)
+    return (run.get("outcome"), checks, *(run.get(key) for key in SESSION_KEYS))
 
 
 def aggregate_runs(runs: list[dict[str, Any]], classify: Callable[[dict[str, Any]], str]) -> list[dict[str, Any]]:
@@ -40,7 +45,7 @@ def aggregate_runs(runs: list[dict[str, Any]], classify: Callable[[dict[str, Any
             "flake_rate": rate,
             "verdict": "FLAKY" if rate else verdicts[0],
             "outcomes": dict(Counter(run.get("outcome") for run in group)),
-            "recovered": all(bool(run.get("recovered")) for run in group),
+            **{key: all(bool(run.get(key)) for run in group) for key in SESSION_KEYS},
         })
     return rows
 
@@ -88,12 +93,16 @@ def compare_aggregated(
         if left is None or right is None:
             regressions.append(item)
             continue
+        lost = [key for key in SESSION_KEYS if left.get(key) and right.get(key) is False]
+        gained = [key for key in SESSION_KEYS if left.get(key) is False and right.get(key)]
+        if lost:
+            item["lost"] = lost
         left_severity = SEVERITY[left["verdict"]]
         right_severity = SEVERITY[right["verdict"]]
         flake_grew = left["verdict"] == right["verdict"] == "FLAKY" and right["flake_rate"] > left["flake_rate"]
-        if right_severity > left_severity or flake_grew:
+        if right_severity > left_severity or flake_grew or lost:
             regressions.append(item)
-        elif right_severity < left_severity:
+        elif right_severity < left_severity or gained:
             improvements.append(item)
         else:
             unchanged.append(item)

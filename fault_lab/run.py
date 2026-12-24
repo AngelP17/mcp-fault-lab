@@ -37,7 +37,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from .baseline_lock import IGNORED_DISTRIBUTIONS
+from .baseline_lock import IGNORED_DISTRIBUTIONS, environment_mismatches, parse_lock
 from .chaos_proxy import ChaosProxy
 from .evidence import aggregate_runs
 from .scenarios import CATALOG, Scenario
@@ -387,7 +387,7 @@ def write_report(out_dir: Path, runs: list[dict[str, Any]], cross: list[dict[str
     flakes = [row for row in aggregate_runs(runs, lambda run: "PASS") if row["flake_rate"]]
     L += ["", "## Flake rates", ""]
     if not flakes:
-        L.append(f"No outcome or FAIL-check disagreement across {meta.get('repeats', 1)} repeat(s).")
+        L.append(f"No outcome, FAIL-check, recovery or teardown disagreement across {meta.get('repeats', 1)} repeat(s).")
     for row in flakes:
         L.append(f"- **{row['scenario']}** mode={row['mode']}: flake rate {row['flake_rate']:.3f} "
                  f"over {row['repeats']} repeats, outcomes {row['outcomes']}")
@@ -471,7 +471,7 @@ async def amain(args: argparse.Namespace) -> int:
 
     cross = cross_checks(runs)
     lock_path = Path("requirements-baseline.lock")
-    reproducible = args.profile == "baseline" and lock_path.is_file()
+    reproducible = args.profile == "baseline" and matches_lock(lock_path)
     meta = {"mcp": version("mcp"), "otel": version("opentelemetry-sdk"),
             "python": sys.version.split()[0], "ran_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
             "commit": os.environ.get("GITHUB_SHA", "local-unrecorded"),
@@ -487,6 +487,16 @@ async def amain(args: argparse.Namespace) -> int:
     warns = sum(c["level"] == "WARN" for r in runs for c in r["checks"]) + len(cross)
     print(f"\n{len(runs)} runs, {fails} FAIL, {warns} WARN -> {out_dir / 'report.md'}")
     return 1 if fails else 0
+
+
+def matches_lock(lock_path: Path) -> bool:
+    """True only when the installed distributions are the locked ones, whatever --profile says."""
+    if not lock_path.is_file():
+        return False
+    problems = environment_mismatches(parse_lock(lock_path.read_text()))
+    if problems:
+        print(f"not reproducible, the environment differs from {lock_path}: {'; '.join(problems[:5])}", file=sys.stderr)
+    return not problems
 
 
 def _installed_distributions() -> dict[str, str]:

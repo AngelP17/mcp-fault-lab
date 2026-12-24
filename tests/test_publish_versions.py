@@ -1,6 +1,11 @@
+import contextlib
+import io
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from fault_lab.publish import render_versions
+from fault_lab.run import matches_lock
 
 META = {
     "mcp": "2.3.0",
@@ -38,3 +43,13 @@ class PublishTests(unittest.TestCase):
         text = render_versions(meta, lock_sha256=None)
         self.assertIn("MCP Python SDK: 2.3.0", text)
         self.assertIn("Reproducible: no", text)
+
+    def test_only_an_environment_that_matches_the_lock_is_reproducible(self):
+        lock = Path(__file__).resolve().parents[1] / "requirements-baseline.lock"
+        for problems in ([], ["mcp installed 2.4.1 != lock 2.3.0"]):
+            stderr = io.StringIO()
+            with (self.subTest(problems=problems), contextlib.redirect_stderr(stderr),
+                  mock.patch("fault_lab.run.environment_mismatches", return_value=problems)):
+                self.assertEqual(matches_lock(lock), not problems)
+                self.assertEqual("mcp installed 2.4.1" in stderr.getvalue(), bool(problems))
+        self.assertFalse(matches_lock(lock.with_name("no-such.lock")))
