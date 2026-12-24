@@ -28,7 +28,7 @@ The hashed lock resolves only on CPython 3.13, Linux x86_64. Elsewhere, install 
 ```bash
 python3.13 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-baseline.lock --require-hashes   # reproducible baseline, every transitive pin
-python -m fault_lab.run --profile baseline --repeats 3       # 23 scenarios x 2 modes x 3 repeats, about 90 s
+python -m fault_lab.run --profile baseline --repeats 3       # 24 scenarios x 2 modes x 3 repeats, about 90 s
 python -m fault_lab.run --only truncate_json --modes auto
 python -m fault_lab.run --otlp http://localhost:4318          # also send traces to Jaeger / Tempo / Grafana
 python repros/transport_error_kills_client.py                 # minimal standalone repro, no proxy
@@ -36,13 +36,13 @@ python repros/transport_error_kills_client.py                 # minimal standalo
 
 Output goes to `out/`: `report.md` (table + findings), `report.json` (every exception, span, and log line), `harness.log`.
 
-Exit code is 1 if any FAIL check fired, so it can run in CI against new SDK releases. On mcp 2.3.0 the full run exits 1: `truncate_json` fails in both modes (6 of 138 runs), which is the finding below.
+Exit code is 1 if any FAIL check fired, so it can run in CI against new SDK releases. On mcp 2.3.0 the full run exits 1: `truncate_json` fails in both modes and `lost_reply` fails in auto mode (9 of 144 runs), all with the first finding below.
 
 The unit tests cover the harness itself, not the SDK: `python -m unittest discover -s tests`.
 
 ## Scenarios
 
-See `fault_lab/scenarios.py`. HTTP 401/403/404/429/500/502/503, JSON-RPC error bodies on 500, stalls with and without timeouts, slow upstream, connection drops mid SSE and mid JSON, HTML or empty bodies, tool crashes and timeouts. Add a `Scenario(...)` line to add a case; new fault kinds go in `ChaosProxy._apply`.
+See `fault_lab/scenarios.py`. HTTP 401/403/404/429/500/502/503, JSON-RPC error bodies on 500, stalls with and without timeouts, slow upstream, connection drops mid SSE and mid JSON, a reply lost after the tool already ran, HTML or empty bodies, tool crashes and timeouts. Add a `Scenario(...)` line to add a case; new fault kinds go in `ChaosProxy._apply`.
 
 ## Results on mcp 2.3.0 (2026-10-20)
 
@@ -54,6 +54,27 @@ See `fault_lab/scenarios.py`. HTTP 401/403/404/429/500/502/503, JSON-RPC error b
 | Gateway 404 mid-call: auto mode reports `-32601 Not Found`, legacy reports `-32600 Session terminated` | INFO | Matches the code comments; mention only if it bites someone. |
 
 Handled well: truncated SSE, HTML or empty JSON bodies, JSON-RPC error bodies on 500, timeouts, tool crashes (no internal detail leaked), session recovery after every non-transport fault.
+
+## A write runs, its reply is lost (2026-12-24)
+
+Every other failing fault answers before the call reaches the server. `lost_reply` lets the call through, waits until the server has finished it, then drops the connection before any of the reply body arrives. The tool counts its own executions, and the count is read after the session closes, so a resend at any point would show.
+
+| SDK | mode | times the write ran | what the caller gets | session |
+|---|---|---|---|---|
+| 2.3.0 | auto | 1 | `httpx2.RemoteProtocolError` in an ExceptionGroup, out of `async with Client` | lost |
+| 2.3.0 | legacy | 1 | `MCPError`, code -32000, "SSE stream ended without a response" | recovers |
+| 2.4.1 | auto | 1 | same as 2.3.0 | lost |
+| 2.4.1 | legacy | 1 | `ConnectionClosedError`, code -32000, same message | recovers |
+
+Three repeats each, no flakes. What that means:
+
+- **The SDK did not resend the call** in any run. A second write would come from the caller's own retry.
+- **On 2.3.0 legacy, only the message text says "maybe done".** The type, code and data match `http_500_jsonrpc_body`, where the server did answer with an error (the lab's synthetic error uses -32000, a code servers are allowed to send). On 2.4.1 the type is different, and its docstring says the peer may still have acted on the request.
+- **The auto mode crash is not a new finding.** It is the transport error in the table above, reached because the server answers with `application/json` in auto mode and SSE in legacy mode. Treat it as "maybe done" too: the write had run.
+
+Not covered: a server with an event store, where the client can resume the stream; a drop before the response headers; and `keep_open_on_network_error=True`, an option in 2.4.1. The lab runs the client defaults.
+
+Reproduce with `python -m fault_lab.run --only lost_reply http_500_jsonrpc_body --repeats 3`, then read "Lost replies" in `out/report.md`.
 
 ## Newer SDK versions
 
@@ -75,7 +96,7 @@ The harness drives the MCP Python SDK only. It does not claim compatibility with
 
 ## Regression CI
 
-The baseline profile installs `requirements-baseline.lock`, which pins MCP 2.3.0 and every transitive distribution with hashes for CPython 3.13 on manylinux x86_64. The latest profile installs `requirements.txt` and is a floating canary, not a second lock. Each run repeats every scenario three times, records a flake rate, and uploads `versions.md` with the exact SDK version, the date, and the resolved distributions as a workflow artifact that expires after 30 days. A follow-up job compares the baseline and canary verdicts and fails on a regression or a new flake. Known session-killing transport failures in `truncate_json` are classified XFAIL; new failures fail CI, missing fault application is ERROR, and fixed known failures are XPASS. Historical October findings are not statements about current SDK behavior. See [claim-to-proof matrix](docs/CLAIMS.md).
+The baseline profile installs `requirements-baseline.lock`, which pins MCP 2.3.0 and every transitive distribution with hashes for CPython 3.13 on manylinux x86_64. The latest profile installs `requirements.txt` and is a floating canary, not a second lock. Each run repeats every scenario three times, records a flake rate, and uploads `versions.md` with the exact SDK version, the date, and the resolved distributions as a workflow artifact that expires after 30 days. A follow-up job compares the baseline and canary verdicts and fails on a regression or a new flake. Known session-killing transport failures in `truncate_json`, and in `lost_reply` in auto mode, are classified XFAIL; new failures fail CI, missing fault application is ERROR, and fixed known failures are XPASS. Historical October findings are not statements about current SDK behavior. See [claim-to-proof matrix](docs/CLAIMS.md).
 
 Lifecycle probes (`cancel_inflight`, `cancel_stalled_session`, `reopen_session`) cancel an in-flight call, require the stalled ASGI request to release when the client disconnects, and check that a closed session cannot be reused while a new session can.
 

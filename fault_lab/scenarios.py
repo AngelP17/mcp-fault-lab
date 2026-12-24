@@ -62,6 +62,8 @@ SCENARIOS: list[Scenario] = [
              fault=Fault("slow", delay=1.0), read_timeout=3.0),
     Scenario("truncate_sse", "Connection drops mid SSE response", "error", fault=Fault("truncate_sse")),
     Scenario("truncate_json", "Connection drops mid JSON body", "error", fault=Fault("truncate_json")),
+    Scenario("lost_reply", "Write completes upstream, connection drops before its reply", "error",
+             tool="record_write", args={}, fault=Fault("lost_reply")),
     Scenario("garbage_json", "200 application/json with an HTML body", "error", fault=Fault("garbage_json")),
     Scenario("html_200", "200 text/html (captive portal / bad ingress)", "error", fault=Fault("html_200")),
     Scenario("empty_200", "200 application/json with empty body", "error", fault=Fault("empty_200")),
