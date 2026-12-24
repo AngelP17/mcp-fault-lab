@@ -37,7 +37,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from .baseline_lock import IGNORED_DISTRIBUTIONS, environment_mismatches, parse_lock
+from .baseline_lock import IGNORED_DISTRIBUTIONS, environment_mismatches, parse_lock, runtime_mismatches
 from .chaos_proxy import ChaosProxy
 from .evidence import aggregate_runs
 from .scenarios import CATALOG, Scenario
@@ -490,10 +490,10 @@ async def amain(args: argparse.Namespace) -> int:
 
 
 def matches_lock(lock_path: Path) -> bool:
-    """True only when the installed distributions are the locked ones, whatever --profile says."""
+    """True only when the interpreter and installed distributions are the locked ones, whatever --profile says."""
     if not lock_path.is_file():
         return False
-    problems = environment_mismatches(parse_lock(lock_path.read_text()))
+    problems = runtime_mismatches() + environment_mismatches(parse_lock(lock_path.read_text()))
     if problems:
         print(f"not reproducible, the environment differs from {lock_path}: {'; '.join(problems[:5])}", file=sys.stderr)
     return not problems

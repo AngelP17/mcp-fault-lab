@@ -97,6 +97,8 @@ def compare_aggregated(
         gained = [key for key in SESSION_KEYS if left.get(key) is False and right.get(key)]
         if lost:
             item["lost"] = lost
+        if gained:
+            item["gained"] = gained
         left_severity = SEVERITY[left["verdict"]]
         right_severity = SEVERITY[right["verdict"]]
         flake_grew = left["verdict"] == right["verdict"] == "FLAKY" and right["flake_rate"] > left["flake_rate"]

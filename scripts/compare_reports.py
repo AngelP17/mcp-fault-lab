@@ -44,7 +44,8 @@ def render(report: dict) -> str:
             lines.append("None.")
         for row in rows:
             lost = f" (no longer {', '.join(row['lost'])})" if row.get("lost") else ""
-            lines.append(f"- {row['scenario']} mode={row['mode']}: {row['left']} -> {row['right']}{lost}")
+            gained = f" (now {', '.join(row['gained'])})" if row.get("gained") else ""
+            lines.append(f"- {row['scenario']} mode={row['mode']}: {row['left']} -> {row['right']}{lost}{gained}")
         lines.append("")
     return "\n".join(lines)
 

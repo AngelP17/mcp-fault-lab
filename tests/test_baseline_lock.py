@@ -1,8 +1,9 @@
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from fault_lab.baseline_lock import environment_mismatches, parse_direct_requirements, parse_lock
+from fault_lab.baseline_lock import environment_mismatches, parse_direct_requirements, parse_lock, runtime_mismatches
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "requirements-baseline.lock"
@@ -31,6 +32,21 @@ class BaselineLockTests(unittest.TestCase):
             parse_lock("uvicorn>=0.30\n")
         with self.assertRaises(ValueError):
             parse_lock("uvicorn==0.55.0\n")
+
+    def test_another_interpreter_or_machine_is_not_what_was_locked(self):
+        def runtime(python="CPython", version=(3, 13), system="Linux", machine="x86_64", libc=("glibc", "2.39")):
+            info = mock.Mock(major=version[0], minor=version[1])
+            with (mock.patch("platform.python_implementation", return_value=python),
+                  mock.patch("platform.libc_ver", return_value=libc), mock.patch("platform.system", return_value=system), mock.patch("platform.machine", return_value=machine),
+                  mock.patch("fault_lab.baseline_lock.sys", mock.Mock(version_info=info))):
+                return runtime_mismatches()
+
+        self.assertEqual(runtime(), [])
+        self.assertEqual(runtime(libc=("glibc", "2.28")), [])
+        for change in ({"python": "PyPy"}, {"version": (3, 12)}, {"system": "Darwin"}, {"machine": "aarch64"},
+                       {"libc": ("glibc", "2.27")}, {"libc": ("", "")}):
+            with self.subTest(change=change):
+                self.assertEqual(len(runtime(**change)), 1)
 
     @unittest.skipUnless(
         os.environ.get("FAULT_LAB_PROFILE", "baseline") == "baseline",

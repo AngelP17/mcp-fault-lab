@@ -49,6 +49,7 @@ class PublishTests(unittest.TestCase):
         for problems in ([], ["mcp installed 2.4.1 != lock 2.3.0"]):
             stderr = io.StringIO()
             with (self.subTest(problems=problems), contextlib.redirect_stderr(stderr),
+                  mock.patch("fault_lab.run.runtime_mismatches", return_value=[]),
                   mock.patch("fault_lab.run.environment_mismatches", return_value=problems)):
                 self.assertEqual(matches_lock(lock), not problems)
                 self.assertEqual("mcp installed 2.4.1" in stderr.getvalue(), bool(problems))

@@ -100,6 +100,7 @@ class CompareTests(unittest.TestCase):
         lost = {"recovered": False, "teardown_clean": True}
         report = self._pair({"recovered": True, "teardown_clean": True}, before=lost)
         self.assertEqual((len(report["improvements"]), report["regressions"]), (1, []))
+        self.assertIn("PASS -> PASS (now recovered)", render(report))
         self.assertEqual(self._pair(lost, before=lost)["regressions"], [])
 
     def test_recovery_that_comes_and_goes_is_a_flake(self):
